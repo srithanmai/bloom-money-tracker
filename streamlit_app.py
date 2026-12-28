@@ -499,20 +499,10 @@ html body [data-baseweb="calendar"] [aria-pressed="true"] {
 # 3. SUPABASE AUTHENTICATION AND DATABASE
 # ==================================================
 
-# Local development reads .env. Streamlit Community Cloud reads app secrets.
 load_dotenv(APP_DIR / ".env")
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
-
-try:
-    if not SUPABASE_URL:
-        SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
-    if not SUPABASE_KEY:
-        SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
-except Exception:
-    # st.secrets is unavailable during local runs when no secrets.toml exists.
-    pass
 
 if not SUPABASE_URL or not SUPABASE_KEY:
     st.error("Supabase settings are missing. Please check the .env file.")
@@ -570,9 +560,7 @@ def show_auth_screen():
                     client = make_supabase_client()
                     result = client.auth.sign_up({"email": new_email.strip(), "password": new_password})
 
-                    # Supabase may return a user with no identities when the
-                    # email address is already registered. Detect that case
-                    # and show a clear message instead of a generic success.
+                    # Detect an email that is already registered.
                     if result.user and not result.user.identities:
                         st.error("This email is already registered. Please use the Log in tab instead.")
                     elif result.session and result.user:
@@ -585,7 +573,9 @@ def show_auth_screen():
                         st.success("Account created. Check your email to confirm it, then return here and log in.")
                 except Exception as exc:
                     error_message = str(exc).lower()
-                    if "already registered" in error_message or "already been registered" in error_message or "user exists" in error_message:
+                    if ("already registered" in error_message
+                            or "already been registered" in error_message
+                            or "user exists" in error_message):
                         st.error("This email is already registered. Please use the Log in tab instead.")
                     else:
                         st.error("We could not create the account. Please check the email and try again.")
@@ -611,6 +601,16 @@ try:
         st.session_state["bloom_user_id"] = auth_result.user.id if auth_result.user else st.session_state.get("bloom_user_id")
     CURRENT_USER_ID = auth_result.user.id if auth_result.user else st.session_state["bloom_user_id"]
     st.session_state["bloom_user_id"] = CURRENT_USER_ID
+    # Currency preference is stored in this user's Supabase Auth metadata.
+    current_user_metadata = (
+        auth_result.user.user_metadata
+        if auth_result.user and auth_result.user.user_metadata
+        else {}
+    )
+    saved_currency = current_user_metadata.get("bloom_currency", "EUR")
+    if saved_currency not in {"EUR", "USD", "INR", "GBP", "CHF", "CAD", "AUD", "JPY"}:
+        saved_currency = "EUR"
+    st.session_state["bloom_currency"] = saved_currency
 except Exception:
     for key in ["bloom_access_token", "bloom_refresh_token", "bloom_user_id", "bloom_supabase_client"]:
         st.session_state.pop(key, None)
@@ -762,8 +762,27 @@ conn = CloudConnection(supabase, CURRENT_USER_ID)
 # 4. HELPER FUNCTIONS
 # ==================================================
 
-def euro(value):
-    return f"€{float(value or 0):,.2f}"
+CURRENCIES = {
+    "EUR": {"name": "Euro", "symbol": "€"},
+    "USD": {"name": "US Dollar", "symbol": "$"},
+    "INR": {"name": "Indian Rupee", "symbol": "₹"},
+    "GBP": {"name": "British Pound", "symbol": "£"},
+    "CHF": {"name": "Swiss Franc", "symbol": "Fr."},
+    "CAD": {"name": "Canadian Dollar", "symbol": "C$"},
+    "AUD": {"name": "Australian Dollar", "symbol": "A$"},
+    "JPY": {"name": "Japanese Yen", "symbol": "¥"},
+}
+
+CURRENCY_CODE = st.session_state.get("bloom_currency", "EUR")
+CURRENCY_SYMBOL = CURRENCIES[CURRENCY_CODE]["symbol"]
+
+
+def money(value):
+    return f"{CURRENCY_SYMBOL}{float(value or 0):,.2f}"
+
+
+# Keep the existing helper name so all existing screens use the preference.
+euro = money
 
 
 def load_transactions():
@@ -819,9 +838,26 @@ with st.sidebar:
 
     st.divider()
 
-    st.markdown("**Currency**")
-    st.markdown("### EUR · €")
+    st.markdown("**Display currency**")
+    currency_options = list(CURRENCIES.keys())
+    selected_currency = st.selectbox(
+        "Choose currency",
+        currency_options,
+        index=currency_options.index(CURRENCY_CODE),
+        format_func=lambda code: f"{code} · {CURRENCIES[code]['symbol']} — {CURRENCIES[code]['name']}",
+        key="bloom_currency_picker",
+        label_visibility="collapsed",
+    )
+    if st.button("Save currency", use_container_width=True):
+        try:
+            supabase.auth.update_user({"data": {"bloom_currency": selected_currency}})
+            st.session_state["bloom_currency"] = selected_currency
+            st.success("Currency display preference saved.")
+            st.rerun()
+        except Exception:
+            st.error("Could not save your currency preference. Please try again.")
 
+    st.caption("This changes symbols only. Stored amounts are not converted.")
     st.caption("Your records are stored privately in your Bloom account.")
 
 
@@ -1086,8 +1122,8 @@ elif page == "Income Management":
         with left:
             source = st.text_input("Income source / employer", placeholder="e.g. Part-time job")
             income_kind = st.selectbox("Income type", ["Salary", "Working student job", "Internship", "Freelance", "Scholarship", "Other"])
-            gross = st.number_input("Gross amount (€)", min_value=0.01, value=1000.00, step=50.00)
-            deductions = st.number_input("Tax and other deductions (€)", min_value=0.00, value=0.00, step=10.00)
+            gross = st.number_input(f"Gross amount ({CURRENCY_SYMBOL})", min_value=0.01, value=1000.00, step=50.00)
+            deductions = st.number_input(f"Tax and other deductions ({CURRENCY_SYMBOL})", min_value=0.00, value=0.00, step=10.00)
         with right:
             status = st.selectbox("Payment status", ["Received", "Pending"])
             date_label = "Date received" if status == "Received" else "Expected payment date"
@@ -1137,18 +1173,18 @@ elif page == "Income Management":
         view = income_df.copy()
         view["Status"] = view.income_status.fillna("Received")
         view["Source"] = view.income_source.fillna("").replace("", "Existing income")
-        view["Gross (€)"] = view.gross_amount.fillna(view.amount)
-        view["Deductions (€)"] = view.deductions.fillna(0)
-        view["Net (€)"] = view.amount
+        view[f"Gross ({CURRENCY_SYMBOL})"] = view.gross_amount.fillna(view.amount)
+        view[f"Deductions ({CURRENCY_SYMBOL})"] = view.deductions.fillna(0)
+        view[f"Net ({CURRENCY_SYMBOL})"] = view.amount
         view["Recurring"] = view.is_recurring.fillna(0).map({0: "No", 1: "Yes"})
         st.dataframe(
-            view[["id", "txn_date", "Source", "category", "Gross (€)", "Deductions (€)", "Net (€)", "Status", "Recurring"]].rename(columns={"id": "ID", "txn_date": "Payment / expected date", "category": "Income type"}),
+            view[["id", "txn_date", "Source", "category", f"Gross ({CURRENCY_SYMBOL})", f"Deductions ({CURRENCY_SYMBOL})", f"Net ({CURRENCY_SYMBOL})", "Status", "Recurring"]].rename(columns={"id": "ID", "txn_date": "Payment / expected date", "category": "Income type"}),
             hide_index=True,
             use_container_width=True
         )
 
-        received_total = view.loc[view.Status == "Received", "Net (€)"].sum()
-        pending_total = view.loc[view.Status == "Pending", "Net (€)"].sum()
+        received_total = view.loc[view.Status == "Received", f"Net ({CURRENCY_SYMBOL})"].sum()
+        pending_total = view.loc[view.Status == "Pending", f"Net ({CURRENCY_SYMBOL})"].sum()
         a, b = st.columns(2)
         a.metric("Total income received", euro(received_total))
         b.metric("Expected / pending income", euro(pending_total))
@@ -1171,8 +1207,8 @@ elif page == "Income Management":
             with e1:
                 edit_source = st.text_input("Source / employer", value=income_row.income_source or income_row.merchant or "")
                 edit_type = st.selectbox("Income type", ["Salary", "Working student job", "Internship", "Freelance", "Scholarship", "Other"], index=( ["Salary", "Working student job", "Internship", "Freelance", "Scholarship", "Other"].index(income_row.category) if income_row.category in ["Salary", "Working student job", "Internship", "Freelance", "Scholarship", "Other"] else 0))
-                edit_gross = st.number_input("Gross amount (€)", min_value=0.01, value=current_gross, step=50.0)
-                edit_deductions = st.number_input("Deductions (€)", min_value=0.0, value=current_deductions, step=10.0)
+                edit_gross = st.number_input(f"Gross amount ({CURRENCY_SYMBOL})", min_value=0.01, value=current_gross, step=50.0)
+                edit_deductions = st.number_input(f"Deductions ({CURRENCY_SYMBOL})", min_value=0.0, value=current_deductions, step=10.0)
             with e2:
                 edit_status = st.selectbox("Payment status", ["Received", "Pending"], index=0 if current_status == "Received" else 1)
                 edit_date = st.date_input("Date received / expected", value=current_date)
@@ -1247,7 +1283,7 @@ elif page == "Add transaction":
             )
 
             amount = st.number_input(
-                "Amount (€)",
+                f"Amount ({CURRENCY_SYMBOL})",
                 min_value=0.01,
                 value=1.00,
                 step=1.00
@@ -1364,7 +1400,7 @@ elif page == "Groceries":
             )
 
             total = st.number_input(
-                "Receipt total (€)",
+                f"Receipt total ({CURRENCY_SYMBOL})",
                 min_value=0.01,
                 value=1.00,
                 step=1.00
@@ -1478,7 +1514,7 @@ elif page == "Groceries":
                 )
 
                 price = e.number_input(
-                    "Price (€)",
+                    f"Price ({CURRENCY_SYMBOL})",
                     min_value=0.0,
                     value=0.0,
                     step=0.5,
@@ -1667,7 +1703,7 @@ elif page == "My commitments":
             )
 
             amount = st.number_input(
-                "Total amount (€)",
+                f"Total amount ({CURRENCY_SYMBOL})",
                 min_value=0.01,
                 value=200.00,
                 step=10.00
@@ -1688,7 +1724,7 @@ elif page == "My commitments":
             )
 
             saved = st.number_input(
-                "Amount already set aside (€)",
+                f"Amount already set aside ({CURRENCY_SYMBOL})",
                 min_value=0.0,
                 value=0.0,
                 step=10.0
@@ -1788,7 +1824,7 @@ elif page == "My commitments":
 
         display = commitments.copy()
 
-        display["Still needed (€)"] = (
+        display[f"Still needed ({CURRENCY_SYMBOL})"] = (
             display.amount - display.saved_amount
         ).clip(lower=0)
 
@@ -1800,7 +1836,7 @@ elif page == "My commitments":
                     "purpose",
                     "amount",
                     "saved_amount",
-                    "Still needed (€)",
+                    f"Still needed ({CURRENCY_SYMBOL})",
                     "due_date",
                     "status"
                 ]
@@ -1808,8 +1844,8 @@ elif page == "My commitments":
                 columns={
                     "person": "Person",
                     "purpose": "Purpose",
-                    "amount": "Total (€)",
-                    "saved_amount": "Set aside (€)",
+                    "amount": f"Total ({CURRENCY_SYMBOL})",
+                    "saved_amount": f"Set aside ({CURRENCY_SYMBOL})",
                     "due_date": "Deadline"
                 }
             ),
@@ -1840,7 +1876,7 @@ elif page == "My commitments":
         with st.form("update_commitment"):
 
             new_saved = st.number_input(
-                "Amount set aside (€)",
+                f"Amount set aside ({CURRENCY_SYMBOL})",
                 min_value=0.0,
                 max_value=float(row.amount),
                 value=min(
@@ -1944,7 +1980,7 @@ elif page == "Budgets":
     with st.form("budget_form"):
 
         budget_amount = st.number_input(
-            "Monthly limit (€)",
+            f"Monthly limit ({CURRENCY_SYMBOL})",
             min_value=0.0,
             value=current_budget,
             step=10.0
@@ -2126,7 +2162,7 @@ elif page == "Transactions":
                     )
 
                     new_amount = st.number_input(
-                        "Amount (€)",
+                        f"Amount ({CURRENCY_SYMBOL})",
                         min_value=0.01,
                         value=float(row.amount),
                         step=1.0
@@ -2261,14 +2297,14 @@ elif page == "Reports":
                 textfont=dict(color="#302536", size=12),
                 textposition="outside",
                 cliponaxis=False,
-                hovertemplate="Month: %{x}<br>Expenses: €%{y:,.2f}<extra></extra>"
+                hovertemplate=f"Month: %{{x}}<br>Expenses: {CURRENCY_SYMBOL}%{{y:,.2f}}<extra></extra>"
             )
             fig.update_layout(
                 paper_bgcolor="#FFFFFF",
                 plot_bgcolor="#FFFFFF",
                 font=dict(family="DM Sans, sans-serif", color="#302536", size=13),
                 title=dict(font=dict(color="#49334F", size=18)),
-                yaxis_title="Amount (€)",
+                yaxis_title=f"Amount ({CURRENCY_SYMBOL})",
                 xaxis_title="",
                 xaxis=dict(color="#49334F", tickfont=dict(color="#49334F", size=12), gridcolor="#F1EAF4", zerolinecolor="#DCCDDD", linecolor="#DCCDDD"),
                 yaxis=dict(color="#49334F", tickfont=dict(color="#49334F", size=12), title_font=dict(color="#49334F"), gridcolor="#F1EAF4", zerolinecolor="#DCCDDD", linecolor="#DCCDDD", rangemode="tozero"),
@@ -2323,14 +2359,14 @@ elif page == "Reports":
                     textfont=dict(color="#302536", size=12),
                     textposition="outside",
                     cliponaxis=False,
-                    hovertemplate="Shop: %{x}<br>Spending: €%{y:,.2f}<extra></extra>"
+                    hovertemplate=f"Shop: %{{x}}<br>Spending: {CURRENCY_SYMBOL}%{{y:,.2f}}<extra></extra>"
                 )
                 fig2.update_layout(
                     paper_bgcolor="#FFFFFF",
                     plot_bgcolor="#FFFFFF",
                     font=dict(family="DM Sans, sans-serif", color="#302536", size=13),
                     title=dict(font=dict(color="#49334F", size=18)),
-                    yaxis_title="Amount (€)",
+                    yaxis_title=f"Amount ({CURRENCY_SYMBOL})",
                     xaxis_title="",
                     xaxis=dict(color="#49334F", tickfont=dict(color="#49334F", size=12), gridcolor="#F1EAF4", zerolinecolor="#DCCDDD", linecolor="#DCCDDD"),
                     yaxis=dict(color="#49334F", tickfont=dict(color="#49334F", size=12), title_font=dict(color="#49334F"), gridcolor="#F1EAF4", zerolinecolor="#DCCDDD", linecolor="#DCCDDD", rangemode="tozero"),
