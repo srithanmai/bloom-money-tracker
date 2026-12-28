@@ -1,0 +1,18 @@
+```gitignore
+# Secrets
+.env
+.streamlit/secrets.toml
+
+# Local database and migration data
+money_tracker.db
+.bloom_migration_progress.json
+
+# Python temporary files
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# System files
+.DS_Store
+```
